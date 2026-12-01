@@ -1,0 +1,5 @@
+# local PyInstaller output (when built from this folder or with --distpath/--workpath here)
+build/
+dist/
+*.zip
+.venv*/

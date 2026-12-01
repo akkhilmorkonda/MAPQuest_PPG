@@ -1,0 +1,201 @@
+# Builds the bench GUI (expo/host/bench_gui.py) for Windows and macOS with
+# PyInstaller (expo/packaging/), smoke-tests each build, and on a bench-v* tag
+# attaches the zips to a GitHub Release. See expo/packaging/README.md.
+#
+# Runs only by hand (Actions > Bench GUI build > Run workflow) or on a bench-v*
+# tag, not on every push: macOS minutes are billed at a multiple on private repos.
+# (Path filters are not evaluated for tag pushes, so there is none.)
+
+name: Bench GUI build
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "bench-v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-gui-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: windows-x64
+            runner: windows-2025
+            arch: AMD64
+          - target: macos-arm64
+            runner: macos-15
+            arch: arm64
+          - target: macos-x64
+            runner: macos-15-intel
+            arch: x86_64
+    env:
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+      PYTHONUTF8: "1"
+      ZIP_NAME: MAPQuest-bench-${{ matrix.target }}.zip
+      # Info.plist version: 1.2.3 from tag bench-v1.2.3 (prefix stripped below), else 0.0.0
+      MAPQUEST_BENCH_VERSION: ${{ startsWith(github.ref, 'refs/tags/bench-v') && github.ref_name || '0.0.0' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: expo/packaging/requirements-bench.txt
+
+      - name: Set version from tag
+        shell: bash
+        run: |
+          v="${MAPQUEST_BENCH_VERSION#bench-v}"
+          echo "MAPQUEST_BENCH_VERSION=$v" >> "$GITHUB_ENV"
+          echo "version $v"
+
+      - name: Check Python architecture
+        shell: bash
+        run: |
+          python -c "import platform, sys, tkinter; print(sys.version); print(platform.machine()); print('Tk', tkinter.TkVersion)"
+          test "$(python -c 'import platform; print(platform.machine())')" = "${{ matrix.arch }}"
+
+      - name: Install build requirements
+        run: |
+          python -m pip install --only-binary=:all: -r expo/packaging/requirements-bench.txt
+
+      - name: Run bench tests
+        run: python -m pytest expo/tests/test_bench_gui.py expo/tests/test_bench_data.py expo/tests/test_bench_runtime.py -q
+
+      - name: Build with PyInstaller
+        run: python -m PyInstaller --noconfirm --clean --distpath dist --workpath build expo/packaging/bench_gui.spec
+
+      # The app is windowed (no stdout); --selftest writes selftest.log, printed below.
+      # Start-Process returns at once for a GUI-subsystem exe, so wait on the process
+      # with a timeout and read its exit code (holding .Handle keeps ExitCode readable).
+      - name: Smoke test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $data = Join-Path $env:RUNNER_TEMP 'selftest'
+          New-Item -ItemType Directory -Force -Path $data | Out-Null
+          $exe = (Resolve-Path 'dist/MAPQuest-bench/MAPQuest-bench.exe').Path
+          $p = Start-Process -FilePath $exe -ArgumentList @('--selftest', '--data-dir', "`"$data`"") -PassThru
+          $null = $p.Handle
+          if (-not $p.WaitForExit(240000)) {
+            Stop-Process -Id $p.Id -Force
+            Write-Output '::error::selftest did not finish within 240 s'
+            exit 1
+          }
+          $p.WaitForExit()
+          Write-Output "selftest exit code: $($p.ExitCode)"
+          if ($p.ExitCode -ne 0) { exit 1 }
+
+      - name: Smoke test (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          data="$RUNNER_TEMP/selftest"
+          mkdir -p "$data"
+          app="dist/MAPQuest-bench.app/Contents/MacOS/MAPQuest-bench"
+          "$app" --selftest --data-dir "$data" &
+          pid=$!
+          for _ in $(seq 240); do
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 1
+          done
+          if kill -0 "$pid" 2>/dev/null; then
+            kill -9 "$pid"
+            echo "::error::selftest did not finish within 240 s"
+            exit 1
+          fi
+          code=0
+          wait "$pid" || code=$?
+          echo "selftest exit code: $code"
+          test "$code" -eq 0
+
+      - name: Show selftest.log
+        if: always()
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/selftest/selftest.log"
+          if [ -f "$log" ]; then cat "$log"; else echo "no selftest.log was written"; fi
+
+      - name: Upload selftest output
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: selftest-${{ matrix.target }}
+          path: ${{ runner.temp }}/selftest
+          if-no-files-found: ignore
+          retention-days: 14
+
+      # Run after the selftest: fails if the app wrote into its own bundle, which
+      # would break the signature and make Gatekeeper call the app damaged.
+      - name: Verify the app's ad-hoc signature (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          codesign --verify --deep --strict --verbose=2 dist/MAPQuest-bench.app
+          lipo -archs dist/MAPQuest-bench.app/Contents/MacOS/MAPQuest-bench
+
+      - name: Zip (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -Path dist/MAPQuest-bench -DestinationPath $env:ZIP_NAME
+
+      - name: Zip (macOS)
+        if: runner.os == 'macOS'
+        run: ditto -c -k --keepParent dist/MAPQuest-bench.app "$ZIP_NAME"
+
+      - name: Upload build
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.ZIP_NAME }}
+          archive: false            # the zip itself is the artifact, named after the file
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Attach to GitHub Release
+    if: startsWith(github.ref, 'refs/tags/bench-v')
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: MAPQuest-bench-*
+          path: release
+          merge-multiple: true
+          skip-decompress: true      # keep the zips as zips
+
+      - name: Check the three zips
+        run: |
+          ls -la release
+          for t in windows-x64 macos-arm64 macos-x64; do
+            unzip -l "release/MAPQuest-bench-$t.zip" > /dev/null
+          done
+
+      - name: Create or update the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$TAG" release/MAPQuest-bench-*.zip --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" release/MAPQuest-bench-*.zip --repo "$GITHUB_REPOSITORY" \
+              --verify-tag --title "Bench GUI $TAG" \
+              --notes "Bench GUI built from $TAG ($GITHUB_SHA). Unsigned: see expo/packaging/README.md for opening it on macOS."
+          fi

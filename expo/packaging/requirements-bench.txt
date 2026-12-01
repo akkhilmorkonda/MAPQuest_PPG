@@ -1,0 +1,39 @@
+# Build and test environment for the packaged bench GUI (expo/packaging/README.md).
+# Every package is pinned, dependencies included, so a tag rebuilds the same app.
+# CI uses Python 3.12; all of these have Python 3.12 wheels for Windows x64,
+# macOS arm64 and macOS x86_64. Install with:
+#   python -m pip install --only-binary=:all: -r expo/packaging/requirements-bench.txt
+# Not opencv: host/requirements.txt lists it for gauge videos; the bench GUI does not use it.
+
+# what the bench GUI imports
+numpy==2.5.4
+scipy==1.18.1
+matplotlib==3.11.2
+pyserial==3.5
+
+# matplotlib's dependencies
+contourpy==1.4.0
+cycler==0.12.1
+fonttools==4.69.1
+kiwisolver==1.5.1
+packaging==26.4
+pillow==13.0.0
+pyparsing==3.3.3
+python-dateutil==4.0.0
+tzdata==2026.6
+
+# the build
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.10
+altgraph==0.17.5
+setuptools==84.2.1
+pefile==2024.8.26; sys_platform == "win32"
+pywin32-ctypes==0.2.3; sys_platform == "win32"
+macholib==1.16.4; sys_platform == "darwin"
+
+# the bench tests, run before building (excluded from the app)
+pytest==9.2.0
+iniconfig==2.3.1
+pluggy==1.7.0
+Pygments==2.21.0
+colorama==0.4.6; sys_platform == "win32"

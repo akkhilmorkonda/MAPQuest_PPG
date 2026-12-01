@@ -49,6 +49,9 @@ DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 DC_MIN, DC_MAX = 105_000, 157_000
 DC_TARGET = (DC_MIN + DC_MAX) // 2
 DARK_MAX = 128
+# Below this, Welch cannot average enough segments for peak prominence to mean
+# anything, and the reported rate swings with the analysis window.
+MIN_PULSE_SECONDS = 30.0
 RATE_TOLERANCE = 0.01  # 1%
 
 OK, BAD, WARN, SKIP = "PASS", "FAIL", "WARN", "SKIP"
@@ -62,13 +65,24 @@ class Tee:
     report rather than thousands of countdown frames.
     """
 
-    def __init__(self, stream):
+    def __init__(self, stream, path: Path | None = None):
         self.stream = stream
         self.lines: list[str] = []
+        # Write through to disk as we go. The first version buffered and
+        # dumped at exit, so a run killed while the plot window was open lost
+        # its log entirely -- which is what happened to the 2026-10-09 graded
+        # capture, taking the Whoop reading with it.
+        self._fh = None
+        if path is not None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self._fh = path.open("w", encoding="utf-8")
 
     def write(self, text: str) -> int:
         if not text.startswith("\r"):
             self.lines.append(text)
+            if self._fh is not None:
+                self._fh.write(text)
+                self._fh.flush()
         return self.stream.write(text)
 
     def flush(self) -> None:
@@ -76,6 +90,11 @@ class Tee:
 
     def __getattr__(self, name):
         return getattr(self.stream, name)
+
+    def close(self) -> None:
+        if self._fh is not None:
+            self._fh.close()
+            self._fh = None
 
     def dump(self, path: Path) -> None:
         path.write_text("".join(self.lines), encoding="utf-8")
@@ -365,7 +384,14 @@ def _channel_metrics(x: np.ndarray, ac: np.ndarray, fs: float,
     peak prominence measures.
     """
     dc = float(np.mean(x))
-    nperseg = int(min(len(x), fs * 8))
+
+    # Welch needs several segments to average before peak heights mean
+    # anything. A 10 s capture with 8 s segments averages ~1 segment -- that
+    # is a raw periodogram, whose variance is as large as its mean, and
+    # "prominence" measured on it is noise. Target ~8 segments while keeping
+    # the resolution fine enough to separate a heart rate from its harmonics.
+    nperseg = int(np.clip(len(x) // 4, fs * 4, fs * 10))
+    nperseg = min(nperseg, len(x))
     f, pxx = sig.welch(x - np.mean(x), fs=fs, nperseg=nperseg)
 
     m: dict = {
@@ -377,6 +403,7 @@ def _channel_metrics(x: np.ndarray, ac: np.ndarray, fs: float,
         "peak_hz": None,
         "bpm": None,
         "prominence_db": None,
+        "harmonics": [],
     }
 
     # How far the spectrum is dominated by sub-cardiac drift and motion.
@@ -400,6 +427,23 @@ def _channel_metrics(x: np.ndarray, ac: np.ndarray, fs: float,
             m["peak_hz"] = float(f[cand[k]])
             m["bpm"] = m["peak_hz"] * 60.0
             m["prominence_db"] = float(proms[k])
+
+            # Harmonic check. A PPG beat is sharply peaked, not sinusoidal, so
+            # a real pulse puts energy at 2x and 3x the fundamental. Noise and
+            # drift do not produce a harmonic series, which makes this a far
+            # stronger discriminator than peak height alone -- and it catches
+            # the opposite error too, where a harmonic is mistaken for the
+            # fundamental.
+            bin_hz = float(f[1] - f[0])
+            tol = bin_hz * 1.5
+            found = []
+            for mult in (2, 3):
+                target = m["peak_hz"] * mult
+                if target > f[-1]:
+                    break
+                if np.any(np.abs(f[peaks] - target) <= tol):
+                    found.append(mult)
+            m["harmonics"] = found
     return m
 
 
@@ -533,6 +577,12 @@ def run_reanalyse(args) -> int:
     r = provocation.analyse(channels, phase_of, protocol, fs,
                             dark=meta["_dark"])
     print(provocation.format_result(r, site=site))
+    arm = float(meta.get("arm_cm", args.arm_cm))
+    dr = provocation.dose_response(r, arm_cm=arm)
+    if dr is not None:
+        print(provocation.format_dose_response(dr))
+    if "whoop_bpm" in meta:
+        print(f"\n  Whoop reading recorded with this run: {meta['whoop_bpm']} bpm")
 
     if args.plot or args.save:
         png = Path(args.reanalyse).with_suffix(".reanalysis.png")
@@ -542,7 +592,8 @@ def run_reanalyse(args) -> int:
 
 def run_provocation_mode(dev: Device, args, report: Report) -> int:
     """Arm-raise blood-volume response test (see host/provocation.py)."""
-    protocol = provocation.DEFAULT_PROTOCOL
+    protocol = (provocation.GRADED_PROTOCOL if args.graded
+                else provocation.DEFAULT_PROTOCOL)
     if args.phase_seconds:
         protocol = [(k, args.phase_seconds, lbl, rest)
                     for k, _d, lbl, rest in protocol]
@@ -584,14 +635,64 @@ def run_provocation_mode(dev: Device, args, report: Report) -> int:
                             dark=dev.meta.dark, link=link)
     print(provocation.format_result(r, site=args.site))
 
+    # -- Graded: does blood volume track wrist height in order? -----------
+    dr = provocation.dose_response(r, arm_cm=args.arm_cm)
+    if dr is not None:
+        print(provocation.format_dose_response(dr))
+        detail = (f"Spearman {dr['spearman_rho']:+.2f}, "
+                  f"{dr['slope_um_per_cm']:+.2f} um/cm, R^2 {dr['r2']:.2f}")
+        if dr.get("extremes_compromised"):
+            report.add(WARN, "volume monotonic with wrist height",
+                       f"COMPROMISED — coupling slipped in "
+                       f"{', '.join(dr['excluded'])}; no conclusion possible")
+        elif not dr["extremes_significant"]:
+            report.add(BAD, "volume monotonic with wrist height",
+                       detail + " — no significant response at the extremes")
+        elif dr["strictly_monotonic"]:
+            report.add(OK, "volume monotonic with wrist height", detail)
+        elif dr["spearman_rho"] <= -0.8:
+            report.add(WARN, "volume monotonic with wrist height",
+                       detail + " — one step out of order")
+        else:
+            report.add(BAD, "volume monotonic with wrist height", detail)
+
+    # -- Independent heart-rate check (rest1 is 30 s in the graded run) ---
+    if args.whoop_bpm is not None:
+        rest_mask = phase_of == 0
+        rest = {c: v[rest_mask] for c, v in channels.items()}
+        rest_s = rest_mask.sum() / dev.meta.fs
+        if rest_s < MIN_PULSE_SECONDS:
+            report.add(SKIP, "heart rate agrees with Whoop",
+                       f"first rest phase is {rest_s:.0f} s; needs "
+                       f">= {MIN_PULSE_SECONDS:.0f} s — use --graded")
+        else:
+            m = analyse_pulse(rest, dev.meta.fs).get("channels", {}).get("ir", {})
+            bpm = m.get("bpm")
+            if bpm is None:
+                report.add(WARN, "heart rate agrees with Whoop",
+                           f"Whoop {args.whoop_bpm:.0f} bpm, no IR pulse peak found")
+            else:
+                diff = bpm - args.whoop_bpm
+                # One FFT bin is ~6 bpm here, so agreement is judged in bins.
+                status = OK if abs(diff) <= 8 else WARN
+                harm = m.get("harmonics") or []
+                report.add(status, "heart rate agrees with Whoop",
+                           f"IR {bpm:.0f} bpm vs Whoop {args.whoop_bpm:.0f} bpm "
+                           f"({diff:+.0f}); harmonics "
+                           f"{'/'.join(f'{x}x' for x in harm) or 'none'}")
+
     verdict = r.verdict
     best = max((e["z"] for e in r.effects.values()), default=float("nan"))
     detail = f"verdict {verdict}, strongest effect z={best:.1f}"
     if verdict == "responds":
         report.add(OK, "responds to blood volume", detail)
-    elif verdict == "inverted":
+    elif verdict == "compromised":
+        report.add(WARN, "responds to blood volume",
+                   detail + " — every comparison straddles a coupling slip")
+    elif verdict in ("inverted", "contradictory"):
         report.add(BAD, "responds to blood volume",
-                   detail + " — response has the wrong sign")
+                   detail + (" — response has the wrong sign" if verdict == "inverted"
+                             else " — manoeuvres disagree; baseline is drifting"))
     else:
         report.add(WARN, "responds to blood volume",
                    detail + " — see the diagnosis above")
@@ -608,6 +709,13 @@ def run_provocation_mode(dev: Device, args, report: Report) -> int:
                 fh.write(f"# recorded_at="
                          f"{datetime.now().isoformat(timespec='seconds')}\n")
                 fh.write(f"# site={args.site}\n")
+                # Run inputs that exist nowhere else. The Whoop reading and
+                # arm length were console-only, so the 2026-10-09 graded run
+                # lost both when its log was not written.
+                fh.write(f"# protocol={'graded' if args.graded else 'provocation'}\n")
+                fh.write(f"# arm_cm={args.arm_cm:g}\n")
+                if args.whoop_bpm is not None:
+                    fh.write(f"# whoop_bpm={args.whoop_bpm:g}\n")
                 # Mirror the full firmware header. Without LED amplitudes a
                 # recording cannot be reproduced or compared against another
                 # run, and LED current is the first thing worth varying.
@@ -659,8 +767,21 @@ def main() -> int:
     ap.add_argument("--site", default="wrist",
                     choices=("wrist", "forearm", "finger", "other"),
                     help="where the sensor is placed; recorded in the output")
+    ap.add_argument("--graded", action="store_true",
+                    help="graded dose-response: arm at +90/+45/-45/-90 deg "
+                         "with rests between (~3 min). Implies --provocation")
+    ap.add_argument("--arm-cm", type=float, default=60.0,
+                    help="shoulder-to-wrist length, for converting arm angle "
+                         "to wrist height")
+    ap.add_argument("--whoop-bpm", type=float, metavar="BPM",
+                    help="heart rate shown on your Whoop during the first rest "
+                         "phase, to cross-check the IR pulse")
     ap.add_argument("--phase-seconds", type=float,
                     help="override every provocation phase duration")
+    ap.add_argument("--settle", type=float, default=0.0, metavar="SEC",
+                    help="wait this long after configuring before capturing, so "
+                         "contact pressure stops settling (drift is worst in the "
+                         "first ~30 s after strapping)")
     ap.add_argument("--stall-timeout", type=float, default=3.0,
                     help="declare the link stalled after this many seconds of "
                          "silence mid-capture")
@@ -671,6 +792,8 @@ def main() -> int:
     ap.add_argument("--save", action="store_true",
                     help="keep the capture as a CSV in data/")
     args = ap.parse_args()
+    if args.graded:
+        args.provocation = True
 
     # --save implies a console log: the report carries the auto-tune steps,
     # warnings and verdicts that the CSV alone does not.
@@ -679,15 +802,14 @@ def main() -> int:
         kind = "provocation" if args.provocation else "bench"
         args.log = DATA_DIR / f"{kind}_{args.site}_{stamp}.log.txt"
 
-    tee = Tee(sys.stdout)
+    tee = Tee(sys.stdout, path=args.log)
     sys.stdout = tee
     try:
         return _main(args, tee)
     finally:
         sys.stdout = tee.stream
+        tee.close()
         if args.log:
-            args.log.parent.mkdir(parents=True, exist_ok=True)
-            tee.dump(args.log)
             print(f"  Saved console report to {args.log}")
 
 
@@ -782,6 +904,10 @@ def _main(args, tee: Tee) -> int:
         if args.provocation:
             return run_provocation_mode(dev, args, report)
 
+        if args.settle > 0:
+            print(f"\n  Settling for {args.settle:.0f} s — leave the sensor "
+                  "strapped and still.")
+            time.sleep(args.settle)
         print(f"\n  Capturing {seconds:.0f} s — keep the sensor still "
               f"on the {args.site}.")
         idx, t_us, channels, link = capture(dev, seconds,
@@ -870,7 +996,17 @@ def _main(args, tee: Tee) -> int:
     # -- Beyond SPEC 3.5: is the sensor actually seeing blood? ------------
     # Every criterion above would pass with the photodiode staring at a wall.
     pulse = analyse_pulse(channels, fs_cfg)
-    if "channels" not in pulse:
+    # Gate on how much DATA arrived, not how long we sat there: if the link
+    # stalled, a 60 s wall-clock run may hold only 10 s of samples, and it is
+    # the sample count that limits what the spectrum can resolve.
+    data_s = n / fs_cfg if fs_cfg else 0.0
+    if data_s < MIN_PULSE_SECONDS:
+        report.add(SKIP, "cardiac pulse detected",
+                   f"capture holds {data_s:.0f} s of data; needs "
+                   f">= {MIN_PULSE_SECONDS:.0f} s "
+                   "for the spectrum to average enough segments. Any rate from a "
+                   "shorter record swings with the analysis window.")
+    elif "channels" not in pulse:
         report.add(WARN, "cardiac pulse detected",
                    f"capture too short to measure ({actual_s:.1f} s; needs ~8 s)")
     else:
@@ -879,6 +1015,9 @@ def _main(args, tee: Tee) -> int:
             if m["bpm"] is not None:
                 bits.append(f"peak {m['bpm']:.0f} bpm, "
                             f"{m['prominence_db']:.1f} dB prominence")
+                h = m.get("harmonics") or []
+                bits.append(f"harmonics at {'/'.join(f'{x}x' for x in h)}"
+                            if h else "no harmonics")
             else:
                 bits.append("no spectral peak in the cardiac band")
             if "drift_ratio" in m:
@@ -892,6 +1031,13 @@ def _main(args, tee: Tee) -> int:
         head = (f"IR {bpm:.0f} bpm at {prom:.1f} dB prominence"
                 if plausible else "no periodic cardiac component on IR")
 
+        harm = m.get("harmonics") or []
+        if harm:
+            head += f", harmonics at {'/'.join(f'{x}x' for x in harm)}"
+        # Harmonics are reported but never rescue a weak peak (D30). Measured
+        # on real captures, an arbitrary in-band frequency "has harmonics" 62%
+        # of the time on a noisy spectrum and 21% even on a clean one at a
+        # 6 dB bar, so a harmonic match is mostly chance.
         if plausible and prom >= 6.0:
             report.add(OK, "cardiac pulse detected", head)
         elif plausible and prom >= 3.0:

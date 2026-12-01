@@ -51,13 +51,16 @@ SYNTH_DEFAULTS = dict(
 
 def make(**overrides):
     """Build a synthetic recording in memory and run the pipeline on it."""
-    args = argparse.Namespace(**{**SYNTH_DEFAULTS, **overrides})
+    args = argparse.Namespace(**{**SYNTH_DEFAULTS,
+                                 **{k: v for k, v in overrides.items() if not k.startswith("_")}})
     rng = np.random.default_rng(args.seed)
     t, ir, red, p_mmhg, _p_idx, _p_raw, dv_true = synth.build(args, rng)
 
     cfg = PipelineConfig(
         ir_only=overrides.get("_ir_only", False),
-        onset_method=overrides.get("_onset_method", "intersect"),
+        onset_method=overrides.get("_onset_method", "hinge"),
+        baseline=overrides.get("_baseline", "sloped"),
+        floor_mu0=overrides.get("_floor_mu0", True),
     )
     d = derive(
         {"ir": ir.astype(float), "red": red.astype(float)},
@@ -190,12 +193,85 @@ def test_threshold_method_is_biased_early():
     backwards. If this ever stops holding, the intersect default should be
     revisited.
     """
-    d, t, p, _, args = make()
+    d, t, p, _, args = make(_onset_method="intersect")
     assert d.threshold_time is not None
     thr_err = float(np.interp(d.threshold_time, t, p)) - args.map
     int_err = onset_mmhg(d, t, p) - args.map
     assert thr_err > 1.0, f"expected threshold method to read high, got {thr_err:+.2f}"
     assert abs(int_err) < abs(thr_err), "intersect should be the more accurate of the two"
+
+
+# ---------------------------------------------------------------------------
+# O5 / D39: blood volume drains under occlusion
+# ---------------------------------------------------------------------------
+
+# Shape of the drain on the 2026-10-09 20:35 trial: ~-1.4 um/s just after
+# inflation, slowing with a time constant of ~18 s. Fill rate ~1.1 um/s (O2).
+SLOWING_DRAIN = dict(drain_rate=-1.4, drain_tau=18.0, fill_rate=1.1)
+
+
+def test_sloped_baseline_with_constant_drain():
+    d, t, p, _, args = make(drain_rate=-0.29, fill_rate=1.1, _onset_method="intersect")
+    err = onset_mmhg(d, t, p) - args.map
+    assert abs(err) <= 1.0, f"sloped-baseline error {err:+.2f} mmHg under a constant drain"
+
+
+@pytest.mark.parametrize("map_true", [70.0, 90.0, 105.0])
+def test_sloped_baseline_with_slowing_drain(map_true):
+    """A curving drain: the line fitted just before onset is still close enough."""
+    d, t, p, _, args = make(map=map_true, _onset_method="intersect", **SLOWING_DRAIN)
+    err = onset_mmhg(d, t, p) - map_true
+    assert abs(err) <= 1.0, f"MAP {map_true}: sloped-baseline error {err:+.2f} mmHg"
+
+
+def test_flat_baseline_reads_low_under_drain():
+    """Characterises the bias D39 removes: a rising ramp meets a level left
+    behind by a falling baseline late, so the pressure reads low."""
+    d, t, p, _, args = make(_baseline="flat", _onset_method="intersect", **SLOWING_DRAIN)
+    err = onset_mmhg(d, t, p) - args.map
+    assert err < -5.0, f"expected the flat baseline to read well low, got {err:+.2f} mmHg"
+    assert d.onset_time_flat == d.onset_time
+    assert d.onset_time_sloped is not None
+    sloped_err = float(np.interp(d.onset_time_sloped, t, p)) - args.map
+    assert abs(sloped_err) < abs(err)
+
+
+def test_sloped_matches_flat_without_drain():
+    """No drain: the fitted slope is ~0 and both baselines agree."""
+    d, t, p, _, _ = make()
+    a = float(np.interp(d.onset_time_sloped, t, p))
+    b = float(np.interp(d.onset_time_flat, t, p))
+    assert abs(a - b) < 0.5, f"sloped {a:.2f} vs flat {b:.2f} mmHg on a flat baseline"
+    assert abs(d.baseline_fit[0]) < 0.05
+
+
+def test_no_false_onset_from_slowing_drain():
+    """A drain that slows makes dV/dt rise towards zero; that is not filling."""
+    d, *_ = make(no_filling=True, cardiac=True, drain_rate=-1.4, drain_tau=18.0)
+    assert d.onset_time is None, f"false onset at t={d.onset_time} from a slowing drain"
+
+
+def test_unfloored_threshold_fires_on_slowing_drain():
+    """Why floor_mu0 exists: with mu0 from the steep start of the drain, the
+    literal SPEC threshold is crossed by the drain decelerating -- long before
+    any blood arrives."""
+    d, t, p, _, args = make(_floor_mu0=False, cardiac=True, **SLOWING_DRAIN)
+    assert d.threshold_time is not None
+    early = float(np.interp(d.threshold_time, t, p)) - args.map
+    assert early > 10.0, f"expected a crossing well before onset, got {early:+.2f} mmHg"
+
+
+def test_fit_baseline_recovers_known_line():
+    from mapquest.pipeline import fit_baseline
+    fs = 100.0
+    t = np.arange(0, 60, 1 / fs)
+    y = 5.0 - 0.3 * t
+    (slope, intercept), (t0, t1) = fit_baseline(y, t, fs, slice(500, 800), 4000, 10.0, 2.0)
+    assert np.isclose(slope, -0.3) and np.isclose(intercept, 5.0)
+    assert np.isclose(t1, 38.0, atol=0.02) and np.isclose(t0, 28.0, atol=0.02)
+    # Too little room before the crossing: falls back to the reference window.
+    (_, _), (t0, t1) = fit_baseline(y, t, fs, slice(500, 800), 900, 10.0, 2.0)
+    assert np.isclose(t0, 5.0) and np.isclose(t1, 7.99)
 
 
 def test_reference_window_defaults_before_deflation():
@@ -238,3 +314,81 @@ def test_cli_roundtrip(tmp_path):
     line = next(ln for ln in out.stdout.splitlines() if "ONSET PRESSURE" in ln)
     value = float(line.split(":")[1].strip().split()[0])
     assert abs(value - 95.0) <= 1.0, f"CLI reported {value} mmHg for a 95 mmHg truth"
+
+
+# ---------------------------------------------------------------------------
+# D43: soft (curved) start of filling -- the hinge onset
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("map_true", [70.0, 90.0, 105.0])
+def test_hinge_on_curved_fill(map_true):
+    """Inflow that grows as the cuff falls: the hinge finds the start, the
+    straight-ramp intersect reads low."""
+    d, t, p, _, args = make(map=map_true, fill_rate=1.1, fill_shape="gradient")
+    err = onset_mmhg(d, t, p) - map_true
+    assert abs(err) <= 1.0, f"MAP {map_true}: hinge error {err:+.2f} mmHg on a curved fill"
+    assert d.hinge_power == 2.0
+    sloped = float(np.interp(d.onset_time_sloped, t, p)) - map_true
+    assert sloped < -3.0, f"expected the straight-ramp intersect to read low, got {sloped:+.2f}"
+
+
+def test_hinge_on_sharp_fill_picks_a_corner():
+    d, t, p, _, args = make()
+    assert d.hinge_power == 1.0
+    assert abs(onset_mmhg(d, t, p) - args.map) <= 1.0
+
+
+def test_hinge_on_curved_fill_with_slowing_drain():
+    d, t, p, _, args = make(fill_shape="gradient", **SLOWING_DRAIN)
+    err = onset_mmhg(d, t, p) - args.map
+    assert abs(err) <= 2.0, f"hinge error {err:+.2f} mmHg on a curved fill over a drain"
+
+
+def test_hinge_with_pulses_on_curved_fill():
+    d, t, p, _, args = make(fill_rate=1.1, fill_shape="gradient", cardiac=True,
+                            artificial_pulse=True)
+    err = onset_mmhg(d, t, p) - args.map
+    # A slow, soft start under a 0.5 Hz artificial pulse is the hardest case:
+    # the hinge reads 1-2 mmHg low; the straight-ramp intersect ~18 mmHg low.
+    assert abs(err) <= 2.5, f"hinge error {err:+.2f} mmHg with pulses"
+    sloped = float(np.interp(d.onset_time_sloped, t, p)) - args.map
+    assert abs(sloped) > 3 * abs(err)
+
+
+def test_steep_refill_finds_the_surge():
+    """D44: a slow trickle from 20 s, then a surge from 35 s."""
+    from scipy.ndimage import gaussian_filter1d
+    from mapquest.pipeline import steep_refill
+    fs = 100.0
+    t = np.arange(0, 60, 1 / fs)
+    dv = 0.4 * np.clip(t - 20, 0, None) + 2.6 * np.clip(t - 35, 0, None)
+    dv = gaussian_filter1d(dv, 0.8 * fs)
+    ddv = np.gradient(dv, t)
+    assert abs(steep_refill(ddv, t, 20.0, 40.0) - 35.0) < 0.3
+    assert steep_refill(ddv, t, 20.0, 20.01) is None
+
+
+def test_surge_check_accepts_a_surge_and_rejects_the_rest():
+    """D46: only a real second stage counts as steep refill."""
+    from scipy.ndimage import gaussian_filter1d
+    from mapquest.pipeline import steep_refill, surge_check
+    fs = 100.0
+    t = np.arange(0, 60, 1 / fs)
+
+    def run(dv, onset, end):
+        dv = gaussian_filter1d(dv, 0.8 * fs)
+        ddv = np.gradient(dv, t)
+        st = steep_refill(ddv, t, onset, end)
+        return st, surge_check(dv, t, onset, st, end)
+
+    two_stage = 0.4 * np.clip(t - 20, 0, None) + 2.6 * np.clip(t - 32, 0, None)
+    st, (ok, why, ratio) = run(two_stage, 20.0, 40.0)
+    assert ok and abs(st - 32) < 0.3 and ratio > 3, why
+
+    one_ramp = 1.5 * np.clip(t - 20, 0, None)                  # automated cycle
+    _st, (ok, why, _r) = run(one_ramp, 20.0, 40.0)
+    assert not ok and "onset corner" in why
+
+    slowing = 1.5 * np.clip(t - 20, 0, None) - 0.03 * np.clip(t - 20, 0, None) ** 2
+    _st, (ok, why, _r) = run(slowing + 0.002 * np.sin(7 * t), 25.0, 45.0)
+    assert not ok, why

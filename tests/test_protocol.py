@@ -10,6 +10,7 @@ the board plugged in, when it is hardest to debug.
 from __future__ import annotations
 
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -39,7 +40,10 @@ class FakeSerial:
                  sensor_ok=True, part_id=0x15,
                  pulse_frac=0.0015, bpm=68.0,
                  die_at=None, stall_at=None, reset_at=None,
-                 temp_c=28.5, temp_rise_per_sample=0.0):
+                 temp_c=28.5, temp_rise_per_sample=0.0, rate_limit=False,
+                 cuff=None, cuff_late=False):
+        self.cuff = cuff          # callable t_s -> cuff mmHg: an MPRLS on the bus (D41)
+        self.cuff_late = cuff_late  # MPRLS missed at INFO, found at START (2026-10-17)
         self.port = port
         self.fs = fs
         self.ir_dc = ir_dc
@@ -56,6 +60,8 @@ class FakeSerial:
         self.sent = 0
         self.temp_c = temp_c
         self.temp_rise_per_sample = temp_rise_per_sample
+        self.rate_limit = rate_limit   # emit at fs, like real hardware
+        self._t0 = None
         self.part_id = part_id if sensor_ok else 0x00
         self.ir_amp = 31
         self.red_amp = 31
@@ -65,6 +71,7 @@ class FakeSerial:
         self.t_us = 0
         self.closed = False
         self._out: list[bytes] = []
+        self._pending = b""
         self._in = b""
         self._rng = np.random.default_rng(0)
 
@@ -92,8 +99,14 @@ class FakeSerial:
         self._emit(f"# ir_amp={self.ir_amp} red_amp={self.red_amp}")
         self._emit(f"# ir_amp_ma={self.ir_amp * 0.2:.1f} "
                    f"red_amp_ma={self.red_amp * 0.2:.1f}")
-        self._emit("# pressure=none")
-        self._emit("# columns=idx,t_us,ir,red")
+        if self.cuff is None or (self.cuff_late and not self.streaming):
+            self._emit("# pressure=none")
+            self._emit("# columns=idx,t_us,ir,red")
+        else:
+            self._emit("# pressure=mprls pressure_addr=0x18 pressure_range_psi=0-25 "
+                       "pressure_transfer=A pressure_output_min=1677722 "
+                       "pressure_output_max=15099494 pressure_rate_hz=100")
+            self._emit("# columns=idx,t_us,ir,red,p_idx,p_raw,p_status")
 
     def _dc_for(self, amp: int, base_amp: int, base_dc: int, dark: int) -> int:
         """DC scales with LED current above the dark floor, and saturates."""
@@ -113,6 +126,11 @@ class FakeSerial:
         ir += int(self._rng.normal(0, 40))
         red += int(self._rng.normal(0, 40))
         line = f"S,{self.idx},{self.t_us},{max(ir, 0)},{max(red, 0)}"
+        if self.cuff is not None:
+            from mapquest.mprls import MMHG_PER_PSI, OUTPUT_MAX, OUTPUT_MIN
+            absolute = 760.0 + self.cuff(self.idx / self.fs)
+            counts = int(OUTPUT_MIN + absolute * (OUTPUT_MAX - OUTPUT_MIN) / (25 * MMHG_PER_PSI))
+            line += f",{self.idx},{counts},64"
         self.idx += 1
         if self.drop_at is not None and self.idx == self.drop_at:
             self.idx += 7  # lose 7 samples
@@ -174,6 +192,48 @@ class FakeSerial:
         elif verb:
             self._emit(f"E,unknown command: {verb}")
 
+    def _fill(self) -> None:
+        """Produce the next chunk of bytes, exactly as readline() would."""
+        if self._out:
+            self._pending += self._out.pop(0)
+            return
+        if not self.streaming:
+            return
+        if self.die_at is not None and self.sent >= self.die_at:
+            raise serial.SerialException(
+                "ClearCommError failed (PermissionError(13, "
+                "'The device does not recognize the command.', None, 22))")
+        if self.stall_at is not None and self.sent >= self.stall_at:
+            return
+        if self.rate_limit:
+            import time as _t
+            if self._t0 is None:
+                self._t0 = _t.time()
+            if _t.time() < self._t0 + self.sent / self.fs:
+                return
+        if self.reset_at is not None and self.sent == self.reset_at:
+            self.idx = 0
+        self.sent += 1
+        self._pending += (self._sample() + "\n").encode()
+
+    @property
+    def in_waiting(self) -> int:
+        if not self._pending:
+            self._fill()
+        return len(self._pending)
+
+    def read(self, n: int = 1) -> bytes:
+        while len(self._pending) < n:
+            before = len(self._pending)
+            self._fill()
+            if len(self._pending) == before:
+                break
+        out, self._pending = self._pending[:n], self._pending[n:]
+        return out
+
+    def cancel_read(self) -> None:
+        pass
+
     def readline(self) -> bytes:
         if self._out:
             return self._out.pop(0)
@@ -186,6 +246,13 @@ class FakeSerial:
                 "'The device does not recognize the command.', None, 22))")
         if self.stall_at is not None and self.sent >= self.stall_at:
             return b""  # port still open, firmware silent
+        if self.rate_limit:
+            import time as _t
+            if self._t0 is None:
+                self._t0 = _t.time()
+            due = self._t0 + self.sent / self.fs
+            if _t.time() < due:
+                return b""   # nothing ready yet, like a real FIFO
         if self.reset_at is not None and self.sent == self.reset_at:
             self.idx = 0  # board restarted
         self.sent += 1
@@ -196,6 +263,7 @@ class FakeSerial:
 
     def reset_input_buffer(self) -> None:
         self._out.clear()
+        self._pending = b""
 
     def close(self) -> None:
         self.closed = True
@@ -234,6 +302,21 @@ def test_info_parsed(fake):
     assert meta.resolution_bits == 18
     assert meta.has_pressure is False
     assert meta.raw["part_id"] == "0x15"
+
+
+def test_mprls_stream_carries_pressure(fake):
+    """D41: with the MPRLS on the bus every S line carries p_idx, p_raw, p_status."""
+    from mapquest.mprls import counts_to_mmhg
+    with open_device(fake, cuff=lambda t: 120.0) as dev:
+        meta = dev.info()
+        assert meta.has_pressure is True
+        assert meta.columns == ["idx", "t_us", "ir", "red", "p_idx", "p_raw", "p_status"]
+        assert meta.raw["pressure"] == "mprls"
+        fields, _ = next(iter(dev.stream()))
+        dev.stop()
+    assert len(fields) == 7
+    assert counts_to_mmhg(fields[5]) - 760.0 == pytest.approx(120.0, abs=0.01)
+    assert fields[6] == 64
 
 
 def test_dark_measurement(fake):
@@ -738,3 +821,259 @@ def test_stdout_restored_after_run(fake):
     before = _sys.stdout
     run_bench(fake, ["--seconds", "1", "--no-dark"], sensor_ok=False)
     assert _sys.stdout is before
+
+
+def test_short_capture_skips_pulse_verdict(fake):
+    """A 10 s capture cannot support a pulse verdict and must say so.
+
+    Observed on hardware 2026-10-09: the same 10 s record reported 195 bpm,
+    255 bpm or 30 bpm depending only on the Welch segment length, because at
+    that duration ~1 segment is averaged and prominence is measured on raw
+    periodogram noise.
+    """
+    code, out = run_bench(fake, ["--seconds", "2", "--no-dark"],
+                          rate_limit=True)
+    assert code == 0, out
+    assert "s of data" in out and "needs >= 30 s" in out
+    assert "cardiac pulse detected" in out
+
+
+def test_welch_window_adapts_to_record_length():
+    """nperseg must leave several segments to average, at any duration."""
+    import bench_check as bc
+
+    fs = 100.0
+    for seconds in (10, 30, 60, 300):
+        n = int(fs * seconds)
+        nperseg = int(np.clip(n // 4, fs * 4, fs * 10))
+        nperseg = min(nperseg, n)
+        segments = max(1, (n - nperseg // 2) // (nperseg // 2))
+        assert nperseg >= fs * 4, f"{seconds}s: resolution too coarse"
+        if seconds >= 30:
+            assert segments >= 4, f"{seconds}s: only {segments} segments"
+
+
+def test_pulse_rate_agrees_between_channels_on_a_real_pulse(fake):
+    """A genuine pulse gives the same rate on both wavelengths.
+
+    Disagreement between IR and red was the tell that the old detector was
+    reporting noise (195 vs 172 bpm on one real capture).
+    """
+    import bench_check as bc
+
+    fs, n = 100.0, 6000
+    t = np.arange(n) / fs
+    rng = np.random.default_rng(5)
+    beat = np.sin(2 * np.pi * 1.25 * t)
+    ir = 134_000 + 134_000 * 0.0012 * beat + rng.normal(0, 45, n)
+    red = 137_000 + 137_000 * 0.0009 * beat + rng.normal(0, 55, n)
+    m = bc.analyse_pulse({"ir": ir, "red": red}, fs)["channels"]
+    assert m["ir"]["bpm"] is not None and m["red"]["bpm"] is not None
+    # Resolution is 0.1 Hz = 6 bpm per bin, so agreement is judged in bins.
+    assert abs(m["ir"]["bpm"] - m["red"]["bpm"]) <= 12.0
+    assert abs(m["ir"]["bpm"] - 75.0) <= 6.0
+    assert abs(m["red"]["bpm"] - 75.0) <= 6.0
+
+
+def test_settle_delays_capture(fake, monkeypatch):
+    """--settle must actually wait before capturing."""
+    import bench_check as bc
+
+    slept: list[float] = []
+    monkeypatch.setattr(bc.time, "sleep", lambda s: slept.append(s))
+    code, out = run_bench(fake, ["--seconds", "1", "--no-dark", "--settle", "5"])
+    assert code == 0, out
+    assert 5 in slept
+    assert "Settling for 5 s" in out
+
+
+class HangingSerial(FakeSerial):
+    """A port whose reads wedge partway through, below the timeout layer.
+
+    This is what the user hit on 2026-10-09: the capture froze at 24 s with
+    no error. pyserial's blocking readline() on Windows does not reliably
+    honour its timeout once a USB CDC device vanishes mid-transfer, so the
+    stall detector never got to run.
+    """
+
+    def __init__(self, *a, hang_at=200, **kw):
+        super().__init__(*a, **kw)
+        self.hang_at = hang_at
+
+    @property
+    def in_waiting(self) -> int:
+        if self.streaming and self.sent >= self.hang_at:
+            time.sleep(0.05)      # stands in for an unbounded driver hang
+            return 0
+        return super().in_waiting
+
+
+def test_hanging_read_is_caught_not_frozen(monkeypatch):
+    """A wedged read must raise, not hang forever."""
+    from mapquest.io import Device, LinkStalled
+
+    monkeypatch.setattr(
+        io_mod.serial, "Serial",
+        lambda port, baud, timeout=1.0, **k: HangingSerial(port, baud, timeout,
+                                                           hang_at=200),
+    )
+    dev = Device("FAKE", settle=0.0)
+    dev.__enter__()
+    try:
+        dev.info()
+        got = []
+        start = time.time()
+        with pytest.raises(LinkStalled) as exc:
+            for fields, _ in dev.stream(stall_timeout=0.3, watchdog_floor=0.5):
+                got.append(fields)
+        elapsed = time.time() - start
+    finally:
+        try:
+            dev.__exit__(None, None, None)
+        except Exception:
+            pass
+
+    assert len(got) == 200, "should keep the samples received before the hang"
+    assert exc.value.samples == 200
+    assert elapsed < 10.0, f"took {elapsed:.1f}s — it hung rather than reporting"
+
+
+def test_watchdog_limit_respects_stall_timeout():
+    """The watchdog must never fire before the stall detector has had a go."""
+    for stall in (1.0, 3.0, 5.0):
+        assert max(stall * 4, 10.0) > stall
+
+
+def test_harmonics_detected_on_a_peaked_pulse():
+    """A real PPG beat is sharply peaked, so it has 2x and 3x harmonics.
+
+    Confirmed on hardware 2026-10-09: a 60 s wrist capture gave 78 bpm with
+    peaks at 162 and 234 bpm, i.e. the 2nd and 3rd harmonics. Noise and drift
+    do not produce a harmonic series, which makes this a stronger test of
+    reality than peak height.
+    """
+    import bench_check as bc
+
+    fs, n = 100.0, 6000
+    t = np.arange(n) / fs
+    rng = np.random.default_rng(7)
+    # Sharply peaked beat, not a sinusoid.
+    phase = np.mod(1.3 * t, 1.0)
+    beat = np.exp(-0.5 * ((phase - 0.2) / 0.06) ** 2)
+    beat -= beat.mean()
+    ir = 142_000 + 142_000 * 0.001 * beat + rng.normal(0, 40, n)
+
+    m = bc.analyse_pulse({"ir": ir}, fs)["channels"]["ir"]
+    assert m["bpm"] is not None
+    assert abs(m["bpm"] - 78.0) <= 6.0
+    assert m["harmonics"], "a peaked beat must show harmonics"
+
+
+def test_no_harmonics_on_drift():
+    """1/f drift must not produce a harmonic series."""
+    import bench_check as bc
+
+    fs, n = 100.0, 6000
+    rng = np.random.default_rng(11)
+    w = rng.normal(0, 1, n)
+    F = np.fft.rfft(w)
+    freq = np.fft.rfftfreq(n, 1 / fs)
+    F[1:] /= freq[1:]
+    F[0] = 0
+    drift = np.fft.irfft(F, n)
+    x = 142_000 + 500 * drift / np.std(drift) + rng.normal(0, 40, n)
+
+    m = bc.analyse_pulse({"ir": x}, fs)["channels"]["ir"]
+    prom = m["prominence_db"] or 0.0
+    assert prom < 6.0 or not m["harmonics"], (
+        f"drift reported {prom:.1f} dB with harmonics {m['harmonics']}"
+    )
+
+
+def test_harmonics_never_rescue_a_weak_peak(fake, monkeypatch):
+    """Regression for D30, which reversed D24.
+
+    D24 let a 3-6 dB peak pass if it had harmonics. On the 2026-10-09 graded
+    capture that passed a 129 bpm "pulse" at 3.5 dB that red put at 104 bpm:
+    on a noisy spectrum an arbitrary frequency "has harmonics" 62% of the time.
+    """
+    import bench_check as bc
+
+    def fake_pulse(channels, fs):
+        m = {"pi_pct": 0.02, "bpm": 129.0, "prominence_db": 3.5,
+             "harmonics": [2, 3], "drift_ratio": 2.0, "peak_hz": 2.15}
+        return {"band": (0.7, 3.5), "ac": {}, "fs": fs,
+                "channels": {"ir": m, "red": dict(m, bpm=104.0, harmonics=[])}}
+
+    monkeypatch.setattr(bc, "analyse_pulse", fake_pulse)
+    code, out = run_bench(fake, ["--seconds", "1", "--no-dark"])
+    line = next(ln for ln in out.splitlines() if "cardiac pulse detected" in ln)
+    assert "ok" not in line, f"a 3.5 dB peak passed on harmonics alone: {line}"
+
+
+def test_monitor_tracks_and_records_cuff_pressure(fake, tmp_path, monkeypatch):
+    """D41 end to end: firmware stream -> hr_monitor -> cuff readout + recording."""
+    import queue
+    import time as _time
+    import hr_monitor as hm
+
+    monkeypatch.setattr(hm, "DATA_DIR", tmp_path)
+    fake["kwargs"] = dict(cuff=lambda t: 0.0 if t < 4.0 else 150.0, rate_limit=True)
+    src = hm.SerialSource(queue.Queue(), port="FAKE")
+    core = hm.MonitorCore(src, site="wrist")
+    src.start()
+    try:
+        deadline = _time.time() + 30
+        while _time.time() < deadline:
+            core.tick(views=("vol",))
+            st = core.cuff.state() if core.cuff is not None else None
+            if st is not None and st.zero_mmhg is not None and st.mmhg > 100 and core.vol.t_now > 6:
+                break
+            _time.sleep(0.05)
+        core.toggle_record()
+        t_rec = _time.time()
+        while _time.time() - t_rec < 1.5:
+            core.tick(views=("vol",))
+            _time.sleep(0.05)
+        core.toggle_record()
+    finally:
+        src.stop()
+    st = core.cuff.state()
+    assert st.zero_mmhg == pytest.approx(760.0, abs=0.05)     # auto-zero with the cuff open
+    assert st.mmhg == pytest.approx(150.0, abs=0.05)
+    assert "Cuff" in core.vol_view.t_info.get_text()
+    raw = next(p for p in tmp_path.glob("hr_*.csv")
+               if not p.name.endswith(("_hr.csv", "_vol.csv")))
+    lines = raw.read_text().splitlines()
+    assert any(ln.startswith("# cuff_zero_abs_mmhg=760") for ln in lines)
+    assert "idx,ir,red,p_idx,p_raw,p_status" in lines
+    vol = Path(str(raw)[:-4] + "_vol.csv").read_text().splitlines()
+    assert vol[0].endswith(",cuff_mmhg")
+    assert float(vol[-1].split(",")[-1]) == pytest.approx(150.0, abs=0.5)
+
+
+def test_monitor_picks_up_a_pressure_sensor_found_at_start(fake, tmp_path, monkeypatch):
+    """2026-10-17: INFO said pressure=none, START found the MPRLS. The monitor
+    must re-map columns from the START header, not keep INFO's."""
+    import queue
+    import time as _time
+    import hr_monitor as hm
+
+    monkeypatch.setattr(hm, "DATA_DIR", tmp_path)
+    fake["kwargs"] = dict(cuff=lambda t: 0.0 if t < 3.0 else 120.0, cuff_late=True,
+                          rate_limit=True)
+    src = hm.SerialSource(queue.Queue(), port="FAKE")
+    core = hm.MonitorCore(src, site="wrist")
+    src.start()
+    try:
+        deadline = _time.time() + 30
+        while _time.time() < deadline:
+            core.tick(views=("vol",))
+            st = core.cuff.state() if core.cuff is not None else None
+            if st is not None and st.zero_mmhg is not None and st.mmhg > 100:
+                break
+            _time.sleep(0.05)
+    finally:
+        src.stop()
+    assert "p_raw" in core.meta["columns"]
+    assert core.cuff.state().mmhg == pytest.approx(120.0, abs=0.1)

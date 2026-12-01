@@ -30,6 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from mapquest.pipeline import COEFF_IR_880, COEFF_RED_660  # noqa: E402
 
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
+FILL_RAMP_S = 5.0   # gradient fill: seconds after onset to reach fill_rate
 
 # Haemoglobin extinction difference (Hb - HbO2) at each wavelength, cm^-1/M,
 # from the Prahl/OMLC tables the SPEC references. The SIGN FLIP between them
@@ -64,10 +65,32 @@ def build(args, rng: np.random.Generator):
     dv_true = np.zeros(n)
     if below.any() and not args.no_filling:
         start = int(np.argmax(below))
-        ramp = (t - t[start]) * args.fill_rate
-        dv_true = np.where(below, np.maximum(ramp, 0.0), 0.0)
+        dt = np.maximum(t - t[start], 0.0)
+        if getattr(args, "fill_shape", "linear") == "gradient":
+            # Inflow grows with (MAP - cuff), which grows linearly as the cuff
+            # bleeds down: volume rises as a parabola from a soft start (D43).
+            # fill_rate is the slope reached FILL_RAMP_S after onset.
+            ramp = 0.5 * (args.fill_rate / FILL_RAMP_S) * dt ** 2
+        else:
+            ramp = dt * args.fill_rate
+        dv_true = np.where(below, ramp, 0.0)
     if args.constant_volume:
         dv_true = np.zeros(n)
+
+    # -- Optional drain under occlusion (O5) -------------------------------
+    # Both real cuff trials showed tissue blood volume FALLING while the cuff
+    # was above systolic, not frozen as the model above assumes. Model it as a
+    # drain starting when the cuff goes up (t=0), at `drain_rate` um/s
+    # (negative), constant or slowing with time constant `drain_tau`. It runs
+    # through onset, so filling adds to it -- the onset is still the corner.
+    # 2026-10-09 20:35 trial: ~-1.4 um/s just after inflation, -0.29 at onset.
+    drain_rate = getattr(args, "drain_rate", 0.0)
+    drain_tau = getattr(args, "drain_tau", 0.0)
+    if drain_rate and not args.constant_volume:
+        if drain_tau > 0:
+            dv_true = dv_true + drain_rate * drain_tau * (1.0 - np.exp(-t / drain_tau))
+        else:
+            dv_true = dv_true + drain_rate * t
 
     # -- Invert the two-wavelength relation to get per-channel delta-OD ----
     # The analysis computes dV = 229*dOD_red + 1555*dOD_ir. We need a split
@@ -146,6 +169,9 @@ def main() -> int:
     ap.add_argument("--deflate-rate", type=float, default=2.0, help="mmHg/s")
     ap.add_argument("--fill-rate", type=float, default=3.0,
                     help="dV*L ramp slope, um/s, once filling starts")
+    ap.add_argument("--fill-shape", choices=("linear", "gradient"), default="linear",
+                    help="linear: a sharp corner; gradient: inflow grows as the cuff falls, "
+                         "a parabola that reaches --fill-rate 5 s after onset (D43)")
     ap.add_argument("--noise", type=float, default=40.0, help="count std dev")
     ap.add_argument("--drift", type=float, default=0.0, help="fractional slow drift")
     ap.add_argument("--cardiac", action="store_true")
@@ -157,6 +183,10 @@ def main() -> int:
     ap.add_argument("--no-filling", action="store_true",
                     help="never fill; the pipeline must report no onset")
     ap.add_argument("--constant-volume", action="store_true")
+    ap.add_argument("--drain-rate", type=float, default=0.0,
+                    help="blood-volume drain under occlusion, um/s (negative), O5")
+    ap.add_argument("--drain-tau", type=float, default=0.0,
+                    help="drain slows with this time constant, s (0 = constant)")
     ap.add_argument("--desaturate", action="store_true",
                     help="trapped blood desaturates 98%% -> --desat-to")
     ap.add_argument("--desat-to", type=float, default=0.70,

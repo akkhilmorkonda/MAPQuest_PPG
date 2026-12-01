@@ -385,6 +385,7 @@ Wording is unchanged; these supersede §4 and §5 where they differ.
   from a short list of candidates (`placeText` in `web/dashboard.html`).
 - **Live cuff pressure rides on the chart,** beside the head of its line like an instrument
   readout; the left number column is gone and time in cuff and release speed sit under the chart.
+  (Superseded in §12.)
 - **Technical view in three ruled zones** (pipeline row, close-up with its notes, the machine
   row), divided by rules instead of 13 outlined boxes. A tripped safety limit tints its zone.
 - **No middle-dot strings:** values sit beside their labels, or follow a comma or colon.
@@ -401,7 +402,7 @@ Wording unchanged; restore points: tags `dashboard-review-baseline` (before any 
   "Watch for", time left), 17 px (body, line labels), 14 px (labels, axes). Technical: 24, 17,
   14 and 12 px. Text uses two weights, 400 and 700; the heavy 800 is kept for the numbers (the
   live readout, the result, the onset).
-- **"Watch for" is written on the chart,** beside the line it describes (the black line while
+- **"Watch for" is written on the chart** (superseded in §12), beside the line it describes (the black line while
   inflating, the red line from the hold on; where the black line will climb while idle), with a
   hairline leader when it has to sit apart, never across another label. During a run the bottom
   row is "Now" (leading) and the time left; the outcome keeps three columns sized by their text.
@@ -423,3 +424,17 @@ and `dashboard-review-fixes-7-9`.
   second of pumping jolts the sensor; it no longer draws a spike or sets the strip's scale.
 - **The event log is set in the page's face,** with its times right-aligned in a column of their
   own. Atkinson Hyperlegible Mono is gone from the page, `dashserve.py` and the board's flash.
+
+## 12. Nothing moves on the charts (2026-11-26)
+
+Supersedes the on-chart readout (§9) and the on-chart "Watch for" (§10). Wording unchanged.
+
+- **Live cuff pressure is a fixed gauge left of the chart** (`#pGauge`). A number that rides the
+  trace is hard to read, so it stays put: "Cuff pressure" with a black swatch, the number, mmHg,
+  and the "Paused" note when readings stop. Idle keeps it small and grey.
+- **The gauge column keys both lines.** "Blood in the forearm", with a crimson swatch, sits level
+  with the blood strip (`placeKeys` follows the chart's scale). No label rides a line any more.
+- **"Watch for" is back in the band under the chart,** the middle of three columns (Now, Watch
+  for, time left), the same grid as the outcome's.
+- **The result chart carries one label, "Blood is back".** The line labels and "The whole run"
+  are gone; the stop marker's "Run stopped" / "Cuff released itself" stays on stopped runs.

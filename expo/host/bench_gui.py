@@ -771,10 +771,13 @@ class BenchApp:
             show("gauge", UNKNOWN, "?")
         elif g == "0":
             show("gauge", BAD, "NOT FOUND (check wiring, Refresh)")
-        elif self.gauge_integrity == "FAIL" or (st is not None and st & 0x04):
-            show("gauge", BAD, "integrity FAIL: replace")
+        # The fitted sensor raises its integrity flag (status 0x44), but its
+        # readings matched a reference gauge (2026-11-30), so the firmware
+        # accepts it (IGNORE_PRESSURE_INTEGRITY). Shown as a note, not a fault.
         elif not self.zeroed:
             show("gauge", "#d08700", "not zeroed (vent, Zero cuff)")
+        elif self.gauge_integrity == "FAIL" or (st is not None and st & 0x04):
+            show("gauge", GOOD, "OK (integrity flag accepted)")
         else:
             show("gauge", GOOD, "OK")
         d = self.duty

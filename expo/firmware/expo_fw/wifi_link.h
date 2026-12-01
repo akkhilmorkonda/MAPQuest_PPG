@@ -49,6 +49,14 @@ uint32_t wifiSendFailures();         // clients closed after a failed or timed-o
 // Loop task only. Next command line from a client, if any.
 bool     wifiPollCommand(WifiCommand &cmd);
 
+// One line of the connection log: a client opened (open) or closed, with
+// "id=5 ip=192.168.4.3 after 2.6 s: <reason>" in detail. Loop task only.
+struct WifiClientEvent {
+  bool open;
+  char detail[96];
+};
+bool     wifiPollClientEvent(WifiClientEvent &e);
+
 // A DUMP from any client, taken out of band so a full command queue can
 // never delay it. Returns the client id, or 0 if none is pending.
 uint32_t wifiTakeDumpRequest();

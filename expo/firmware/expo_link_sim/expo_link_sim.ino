@@ -396,12 +396,33 @@ static uint32_t g_loop_max_us = 0;        // since boot
 static uint32_t g_loop_win_max_us = 0;    // since the last ST line
 static uint32_t g_slow_passes = 0;
 static uint32_t g_last_dropped = 0;
-static uint32_t g_last_slow = 0, g_last_failed = 0;
+
+static const char *resetReasonName(esp_reset_reason_t r) {
+  switch (r) {
+    case ESP_RST_POWERON:   return "power_on";
+    case ESP_RST_EXT:       return "external_pin";
+    case ESP_RST_SW:        return "software";
+    case ESP_RST_PANIC:     return "panic";
+    case ESP_RST_INT_WDT:   return "interrupt_watchdog";
+    case ESP_RST_TASK_WDT:  return "task_watchdog";
+    case ESP_RST_WDT:       return "other_watchdog";
+    case ESP_RST_DEEPSLEEP: return "deep_sleep";
+    case ESP_RST_BROWNOUT:  return "brownout";
+    case ESP_RST_SDIO:      return "sdio";
+    case ESP_RST_USB:       return "usb";             // the USB port reset it (a serial open)
+    case ESP_RST_JTAG:      return "jtag";
+    case ESP_RST_EFUSE:     return "efuse";
+    case ESP_RST_PWR_GLITCH: return "power_glitch";   // supply dipped (a battery sag)
+    case ESP_RST_CPU_LOCKUP: return "cpu_lockup";
+    default:                return "unknown";
+  }
+}
 
 static void printInfo() {
   Out.printf("# firmware=%s\n", FIRMWARE_VERSION);
   Out.println(F("# board=esp32-wroom-32d mode=link_simulator sensors=simulated"));
-  Out.printf("# reset_reason=%d\n", (int)esp_reset_reason());
+  Out.printf("# reset_reason=%s uptime_s=%lu\n", resetReasonName(esp_reset_reason()),
+             (unsigned long)(millis() / 1000));
   wifiPrintInfo(Out);
   Out.printf("# controller=%lu controller_timeout_ms=%lu run_by_wifi=%d\n",
              (unsigned long)g_controller, (unsigned long)CONTROLLER_TIMEOUT_MS, g_run_by_wifi ? 1 : 0);
@@ -440,17 +461,11 @@ static void statusLine() {
     event("wifi_overflow", d);
     g_last_dropped = dropped;
   }
-  // A device closed by the board (it vanished or fell behind). The others
-  // lost nothing; this says why that one went.
-  const uint32_t slow = wifiSlowClosures(), failed = wifiSendFailures();
-  if (slow != g_last_slow || failed != g_last_failed) {
-    char d[64];
-    snprintf(d, sizeof(d), "too_slow=%lu send_failed=%lu", (unsigned long)(slow - g_last_slow),
-             (unsigned long)(failed - g_last_failed));
-    event("wifi_client_closed", d);
-    g_last_slow = slow;
-    g_last_failed = failed;
-  }
+  // The connection log: every Wi-Fi client that opens or closes, and why it
+  // closed (wifi_link.cpp). A few per pass, so a burst can't stall the loop.
+  WifiClientEvent ce;
+  for (int i = 0; i < 4 && wifiPollClientEvent(ce); i++)
+    event(ce.open ? "wifi_client_open" : "wifi_client_closed", ce.detail);
 }
 
 // ===========================================================================
@@ -638,7 +653,7 @@ void setup() {
   Serial.begin(SERIAL_BAUD);
   delay(100);
   Serial.println();
-  Serial.printf("# %s booting\n", FIRMWARE_VERSION);
+  Serial.printf("# %s booting, reset_reason=%s\n", FIRMWARE_VERSION, resetReasonName(esp_reset_reason()));
 
   btStop();
   const bool ok = wifiBegin();

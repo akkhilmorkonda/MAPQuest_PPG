@@ -85,19 +85,28 @@ svg text { font-family: var(--sans); }
 #pSteps .chip.act.safety { color: var(--safety); border-bottom-color: var(--safety); }
 #pSteps .joint { align-self: center; background: var(--line); }
 #pLive { border: 0; padding: 0; font-size: 14px; }
-/* public: the live number rides on the chart (at the head of the pressure line); the
-   time facts sit under it, each label beside its value */
-.facts { display: flex; gap: 40px; align-items: baseline; padding-left: 44px; }
+/* public: the live cuff pressure is a fixed gauge left of the chart, keyed to the black
+   line by its swatch; the time facts sit under both, each label beside its value */
+#pGauge { flex: 0 0 240px; display: flex; flex-direction: column; padding: 40px 20px 0 0; border-right: 1px solid var(--line2); }
+#pGauge .glabel { display: flex; align-items: center; gap: 10px; font-size: 17px; font-weight: 700; color: var(--navy); }
+#pGauge .key { width: 22px; height: 3px; border-radius: 2px; background: var(--navy); flex-shrink: 0; }
+#pGauge { position: relative; }
+#pGauge .glabel.blood { position: absolute; left: 0; right: 20px; color: var(--crimson-dk); }
+#pGauge .glabel.blood .key { height: 4px; background: var(--crimson); }
+#pGauge .gstale { min-height: 20px; margin-top: 6px; font-size: 14px; font-weight: 700; color: var(--crimson-dk); line-height: 1.25; }
+#pGauge .gvalue { font-size: 116px; font-weight: 800; line-height: 0.9; letter-spacing: -0.03em; color: var(--navy); margin-top: 6px; }
+#pGauge .gunit { font-size: 24px; font-weight: 700; color: var(--ink2); margin-top: 10px; }
+#pub.stale #pGauge .gvalue { color: #B9A5A1; }
+#pub.idle #pGauge .gvalue { font-size: 56px; color: var(--mute); }
+#pub.idle #pGauge .gunit { font-size: 17px; margin-top: 4px; }
+.facts { display: flex; gap: 40px; align-items: baseline; }
 .facts > span { display: flex; gap: 10px; align-items: baseline; }
 .facts .big { font-size: 24px; font-weight: 700; }
 #pub.stale .facts .big { color: #B9A5A1; }
 /* public: the three messages as one open band; each label hangs beside its text */
-/* During a run "Now" leads and "Watch for" is written on the chart, beside the line it
-   means; the outcome keeps three columns sized by what they say. */
-.tri { display: grid; grid-template-columns: minmax(0, 2.1fr) minmax(0, 0.9fr); height: 204px; border-top: 1px solid var(--line); }
-#pMid { display: none; }
-#pub.outcome .tri { grid-template-columns: minmax(0, 1.2fr) minmax(0, 1.3fr) minmax(0, 0.75fr); }
-#pub.outcome #pMid { display: grid; }
+/* Nothing is written on the charts but their axes (and "Blood is back" on a result):
+   during a run the band holds Now, Watch for and the time left. */
+.tri { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1.3fr) minmax(0, 0.75fr); height: 204px; border-top: 1px solid var(--line); }
 .tri > div { padding: 24px 30px 0 0; min-width: 0; }
 .tri > div + div { padding-left: 30px; border-left: 1px solid var(--line2); }
 .hang { display: grid; grid-template-columns: 76px minmax(0, 1fr); column-gap: 14px; row-gap: 8px; align-items: baseline; align-content: start; }
@@ -202,9 +211,18 @@ body.board #panel { display: grid; grid-template-columns: minmax(0, 1.1fr) minma
     </div>
   </div>
 
-  <!-- live / idle: the cuff pressure is read off the chart, at the head of its line -->
+  <!-- live / idle: the cuff pressure is its own gauge on the left; the chart is beside it -->
   <div id="pLiveBody" style="display: flex; flex-direction: column; gap: 8px; flex-grow: 1; min-height: 0">
-    <svg id="pTimeline" viewBox="0 0 1528 490" style="width: 100%; flex-grow: 1; min-height: 0" role="img" aria-label="The run as a timeline: cuff pressure, with its current value, and blood in the forearm"></svg>
+    <div style="display: flex; gap: 24px; flex-grow: 1; min-height: 0">
+      <div id="pGauge" aria-live="off">
+        <div class="glabel"><span class="key"></span>Cuff pressure</div>
+        <div id="pGaugeStale" class="gstale"></div>
+        <div id="pGaugeValue" class="gvalue">0</div>
+        <div class="gunit">mmHg</div>
+        <div id="pBloodKey" class="glabel blood"><span class="key"></span>Blood in the forearm</div>
+      </div>
+      <svg id="pTimeline" viewBox="0 0 1264 490" style="flex: 1 1 0; min-width: 0; height: 100%" role="img" aria-label="The run as a timeline: cuff pressure and blood in the forearm"></svg>
+    </div>
     <div class="facts">
       <span><span class="lbl">Time in cuff</span><span id="pTime" class="big">0 s</span></span>
       <span><span class="lbl">Release speed</span><span id="pSpeed" class="big">—</span></span>
@@ -354,7 +372,8 @@ const D = {
 };
 // Board mode only: this iPad's link, control, and its second link to the laptop.
 const B = { open: false, me: 0, claimRefused: false, err: '', errAt: 0, view: 'PUBLIC',
-  restSince: 0, lap: null, lapUrl: '', lapOpen: false };
+  restSince: 0, lap: null, lapUrl: '', lapOpen: false,
+  tries: 0, drops: 0, openAt: 0, lastDrop: '' };   // the board link's own log, shown on the panel
 const irPre = [];                                   // the last 2 s of IR before a run: the reference
 let lastIdx = {}, counts = {}, rates = {}, missing = 0;
 setInterval(() => { for (const k in counts) { rates[k] = counts[k]; counts[k] = 0; } }, 1000);
@@ -379,18 +398,35 @@ function newRun(t0) {
 
 // ---- the stream -------------------------------------------------------------
 let ws = null;
+// Why a connection closed, from its close code: 1006 means no close frame
+// (Wi-Fi lost, or the board dropped it); 1001 means this page went away.
+const CLOSE_WHY = { 1000: 'closed normally', 1001: 'page left or hidden', 1006: 'no close frame: Wi-Fi or board dropped it',
+  1011: 'board error' };
 function connect() {
-  try { ws = new WebSocket(WS_URL); } catch (e) { setTimeout(connect, 1000); return; }
-  ws.onopen = () => {
+  let w;
+  try { w = new WebSocket(WS_URL); } catch (e) { B.tries++; setTimeout(connect, 1000); return; }
+  ws = w;
+  w.onopen = () => {
+    if (ws !== w) return;
     D.dash = true;
+    B.openAt = performance.now(); B.tries = 0;
     if (ON_BOARD) {           // the iPad runs the cuff: take control, and learn where the laptop is
       B.open = true; B.claimRefused = false; B.restSince = 0;
-      ws.send('INFO'); ws.send('CLAIM');
+      w.send('INFO'); w.send('CLAIM');
     }
   };
-  ws.onmessage = (e) => { for (const ln of e.data.split('\n')) handle(ln.trim()); };
-  ws.onclose = () => { D.dash = false; D.board = false; B.open = false; B.me = 0; setTimeout(connect, 1000); };
-  ws.onerror = () => { try { ws.close(); } catch (e) {} };
+  w.onmessage = (e) => { if (ws === w) for (const ln of e.data.split('\n')) handle(ln.trim()); };
+  w.onclose = (e) => {
+    if (ws !== w) return;     // an older socket closing late: the current one is unaffected
+    const was = B.openAt ? ((performance.now() - B.openAt) / 1000).toFixed(1) + ' s' : '';
+    if (B.openAt) B.drops++;
+    B.lastDrop = `code ${e.code}${e.reason ? ' ' + e.reason : ''}${was ? ' after ' + was : ' before opening'}` +
+      (CLOSE_WHY[e.code] ? ` (${CLOSE_WHY[e.code]})` : '');
+    console.info('board link closed:', B.lastDrop, 'retry', B.tries + 1);
+    B.openAt = 0; B.tries++;
+    D.dash = false; D.board = false; B.open = false; B.me = 0; setTimeout(connect, 1000);
+  };
+  w.onerror = () => { try { w.close(); } catch (e) {} };
 }
 // The board drops a silent controller after 2 s (and dumps the cuff in INFLATE or HOLD).
 setInterval(() => {
@@ -697,17 +733,6 @@ function blockOut(obst, c, w, h) {      // a placed label is an obstacle for the
   for (let x = b.x0; x <= b.x1; x += 8) for (let y = b.y0; y <= b.y1; y += 8) obst.push({ x, y });
   (obst.boxes || (obst.boxes = [])).push(b);
 }
-// Candidates along a line: above and below points spread over it.
-function alongLine(pts, fracs, above, below) {
-  const out = [];
-  for (const fr of fracs) {
-    const q = pts[Math.min(pts.length - 1, Math.floor(fr * pts.length))];
-    if (!q) continue;
-    out.push({ x: q.x, y: q.y - above, anchor: 'middle' }, { x: q.x, y: q.y + below, anchor: 'middle' });
-  }
-  return out;
-}
-
 function timelineSvg(H, showCursor, W) {
   const r = D.run, pl = plan();
   const T = Math.max(pl.total, 30);
@@ -728,98 +753,19 @@ function timelineSvg(H, showCursor, W) {
     const pPts = ptsOf(r.pts, X, Y, 'p'), bPts = ptsOf(bv, X, YB);
     obst = pPts.concat(bPts);
     const lastB = bv.length ? bv[bv.length - 1] : null;
-    const bw = textW('Blood in the forearm', 17, 700), cw = textW('Cuff pressure', 17, 700);
-    const strip = { x0: PLOT_L, x1: f.W, y0: bTop - 12, y1: base - 2 };
+    // No words ride on the lines: the gauge's keys name them (live), and the result names
+    // only the moment blood came back.
     if (live) {
       const xn = X(pl.now);
       s += `<line x1="${xn}" y1="${BAND_TOP}" x2="${xn}" y2="${base}" stroke="#211818" stroke-width="1.5" stroke-dasharray="4 4"/>`;
       if (fin(D.p)) s += `<circle cx="${xn}" cy="${Y(D.p)}" r="8" fill="#211818" stroke="#FCF6F3" stroke-width="3"/>`;
-      if (lastB) {
-        const yb = YB(lastB.v);
-        s += `<circle cx="${xn}" cy="${yb}" r="7" fill="#C1203B" stroke="#FCF6F3" stroke-width="3"/>`;
-        // the label rides beside the blood line's head, where the run has not drawn yet
-        const c = placeText([{ x: xn + 16, y: yb + 6, anchor: 'start' }, { x: xn + 16, y: yb - 10, anchor: 'start' },
-          { x: xn + 16, y: yb + 22, anchor: 'start' }, { x: xn - 16, y: yb - 12, anchor: 'end' }, { x: xn - 16, y: yb + 26, anchor: 'end' }],
-          bw, 17, bPts, strip);
-        s += `<text x="${c.x}" y="${c.y}" style="font: 700 17px var(--sans); fill: #9A1530" text-anchor="${c.anchor}">Blood in the forearm</text>`;
-        blockOut(obst, c, bw, 17);
-      }
-      for (let y = BAND_TOP; y <= base; y += 8) obst.push({ x: xn, y });
-    } else if (r.pts.length) {
-      const top = { x0: PLOT_L, x1: f.W, y0: BAND_TOP + 4, y1: f.pBase };
-      const c = placeText(alongLine(pPts, [0.3, 0.22, 0.4, 0.5, 0.15, 0.62], 16, 32), cw, 17, obst, top);
-      s += `<text x="${c.x}" y="${c.y}" style="font: 700 17px var(--sans); fill: #211818" text-anchor="${c.anchor}">Cuff pressure</text>`;
-      blockOut(obst, c, cw, 17);
-      if (bPts.length) {
-        const cb = placeText(alongLine(bPts, [0.3, 0.4, 0.22, 0.5, 0.15, 0.6], 14, 30), bw, 17, obst, strip);
-        s += `<text x="${cb.x}" y="${cb.y}" style="font: 700 17px var(--sans); fill: #9A1530" text-anchor="${cb.anchor}">Blood in the forearm</text>`;
-        blockOut(obst, cb, bw, 17);
-      }
+      if (lastB) s += `<circle cx="${xn}" cy="${YB(lastB.v)}" r="7" fill="#C1203B" stroke="#FCF6F3" stroke-width="3"/>`;
     }
   }
   s += `<text x="${PLOT_L}" y="${H - 4}" style="font: 400 14px var(--sans); fill: #5B4946">0 s</text>`;
   const tail = r && !r.active ? `${Math.round(T)} s` : `about ${Math.round(T)} s, vents at ${Math.round(D.pStop)} mmHg`;
   s += `<text x="${f.W}" y="${H - 4}" style="font: 400 14px var(--sans); fill: #5B4946" text-anchor="end">${tail}</text>`;
   return { svg: s, X, Y, YB, T, base, f, obst };
-}
-
-// The live cuff pressure, set beside the head of its line like an instrument readout.
-function readoutSvg(f, obst, x, y, value, staleText, big) {
-  big = big || 116;
-  const w = textW(value, big, 800) + 116, h = big + 12;
-  const by = (yy) => Math.max(BAND_TOP + h, Math.min(f.pBase - 8, yy));
-  const c = placeText([{ x: x + 30, y: by(y + 40), anchor: 'start' }, { x: x - 30, y: by(y + 40), anchor: 'end' },
-    { x: x + 30, y: by(BAND_TOP + h + 4), anchor: 'start' }, { x: x - 30, y: by(BAND_TOP + h + 4), anchor: 'end' },
-    { x: x + 30, y: by(f.pBase - 8), anchor: 'start' }, { x: x - 30, y: by(f.pBase - 8), anchor: 'end' }],
-    w, h, obst, { x0: PLOT_L, x1: f.W, y0: BAND_TOP, y1: f.pBase + 4 });
-  const ink = staleText ? '#B9A5A1' : '#211818';
-  let s = `<text x="${c.x}" y="${c.y - big * 0.78}" style="font: 700 14px var(--sans); fill: #5B4946" text-anchor="${c.anchor}">Cuff pressure</text>`;
-  s += `<text x="${c.x}" y="${c.y}" style="font: 800 ${big}px var(--sans); fill: ${ink}; letter-spacing: -0.02em" text-anchor="${c.anchor}">${esc(value)}<tspan dx="12" style="font-size: 24px; font-weight: 700; fill: #5B4946; letter-spacing: 0">mmHg</tspan></text>`;
-  if (staleText) s += `<text x="${c.x}" y="${c.y - big * 0.78 - 24}" style="font: 700 14px var(--sans); fill: #9A1530" text-anchor="${c.anchor}">${esc(staleText)}</text>`;
-  blockOut(obst, c, w, h);
-  return s;
-}
-
-// "Watch for", written on the chart beside the line it is about (target: that line's head,
-// or a spot where it will be). Nearest clear spot first; a leader when it sits apart.
-function wrapWords(str, max) {
-  const lines = []; let cur = '';
-  for (const w of str.split(' ')) { if (cur && (cur + ' ' + w).length > max) { lines.push(cur); cur = w; } else cur = cur ? cur + ' ' + w : w; }
-  if (cur) lines.push(cur);
-  return lines;
-}
-function watchSvg(f, obst, target, head, sub, leader) {
-  const subLines = wrapWords(sub, 40);
-  const w = Math.max(textW(head, 24, 700), ...subLines.map((l) => textW(l, 17, 400)), 90);
-  const h = 14 + 10 + 24 + 8 + subLines.length * 23 - 23;         // from the label's cap to the last baseline
-  const bounds = { x0: PLOT_L + 8, x1: f.W, y0: BAND_TOP + 4, y1: f.base - 2 };
-  const cands = [];
-  for (const dx of [36, 260, 480, -36, -260]) for (const dy of [-h / 2, -h - 16, 40, h]) {
-    cands.push({ x: target.x + dx, y: target.y + dy + h / 2, anchor: dx < 0 ? 'end' : 'start' });
-  }
-  for (const y of [f.pBase - 8, f.base - 6, BAND_TOP + h + 6]) cands.push({ x: f.W - w - 8, y, anchor: 'start' }, { x: PLOT_L + 24, y, anchor: 'start' });
-  const mid = (c) => { const b = boxOf(c, w, h); return [(b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2]; };
-  cands.sort((a, b) => { const [ax, ay] = mid(a), [bx, by2] = mid(b); return Math.hypot(ax - target.x, ay - target.y) - Math.hypot(bx - target.x, by2 - target.y); });
-  const c = placeText(cands, w, h, obst, bounds);
-  const b = boxOf(c, w, h), x = c.anchor === 'end' ? c.x - w : c.x, y0 = c.y - h + 14;
-  let s = '';
-  if (leader) {        // a hairline from the nearest edge of the note to the line it describes
-    const ex = Math.max(b.x0 + 6, Math.min(b.x1 - 6, target.x)), ey = Math.max(b.y0 + 4, Math.min(b.y1 - 4, target.y));
-    // never across another label: then the note's position alone has to do
-    const crosses = (obst.boxes || []).some((o) => {
-      for (let k = 1; k < 20; k++) {
-        const px = ex + (target.x - ex) * k / 20, py = ey + (target.y - ey) * k / 20;
-        if (px > o.x0 && px < o.x1 && py > o.y0 && py < o.y1) return true;
-      }
-      return false;
-    });
-    if (!crosses && Math.hypot(ex - target.x, ey - target.y) > 34) s += `<line x1="${ex}" y1="${ey}" x2="${target.x}" y2="${target.y}" stroke="#B9928D" stroke-width="1.5"/>`;
-  }
-  s += `<text x="${x}" y="${y0}" style="font: 700 14px var(--sans); fill: #5B4946">Watch for</text>`;
-  s += `<text x="${x}" y="${y0 + 34}" style="font: 700 24px var(--sans); fill: #211818">${esc(head)}</text>`;
-  subLines.forEach((l, i) => { s += `<text x="${x}" y="${y0 + 34 + 26 + i * 23}" style="font: 400 17px var(--sans); fill: #5B4946">${esc(l)}</text>`; });
-  blockOut(obst, c, w, h);
-  return s;
 }
 
 // ---- public screens -----------------------------------------------------------
@@ -855,9 +801,18 @@ function renderPublic(ph) {
   const live = ph !== 'outcome';
   $('pub').classList.toggle('outcome', !live);
   $('pub').classList.toggle('idle', ph === 'idle');
-  $('pLiveBody').style.display = live ? 'grid' : 'none';
+  $('pLiveBody').style.display = live ? 'flex' : 'none';
   $('pResultBody').style.display = live ? 'none' : 'grid';
   if (live) renderPublicLive(ph); else renderPublicOutcome();
+}
+
+// The gauge's keys sit level with their strips: cuff pressure beside the pressure strip,
+// blood in the forearm beside the blood strip (the chart scales to fit its box).
+function placeKeys(f) {
+  const svg = $('pTimeline'), w = svg.clientWidth, h = svg.clientHeight;
+  if (!w || !h) return;
+  const k = Math.min(w / f.W, h / 490), top = (h - 490 * k) / 2;
+  $('pBloodKey').style.top = Math.round(top + f.bTop * k) + 'px';
 }
 
 function renderPublicLive(ph) {
@@ -865,30 +820,24 @@ function renderPublicLive(ph) {
   const value = ph === 'idle' ? '0' : fin(D.p) ? String(Math.max(0, Math.round(D.p))) : '--';
   $('pTime').textContent = ph === 'idle' ? '0 s' : fmtS(pl.now);
   $('pSpeed').textContent = ph === 'deflate' && fin(D.rate) ? Math.abs(D.rate).toFixed(1) + ' mmHg/s' : ph === 'hold' ? 'holding' : '—';
-  const W = 1528, H = 490;
+  // the gauge stays put on the left; idle keeps it small, "Next up: you" leads
+  $('pGaugeValue').textContent = value;
+  $('pGaugeStale').textContent = ph === 'idle' ? '' : D.staleText;
+  const W = 1264, H = 490;
   const [cap, sub, watch, watchSub] = LIVE_TEXT[ph](pl);
   if (ph === 'idle') {
-    const f = timelineFrame(H, 80, 10, 20, null, W), obst = [];
-    let s = timelineIdle(f, H);
-    blockOut(obst, { x: (PLOT_L + W) / 2, y: (BAND_TOP + f.pBase) / 2, anchor: 'middle' }, textW('The next run draws here as it happens', 24, 400), 24);
-    s += readoutSvg(f, obst, f.X(0), f.pBase, value, '', 56);       // idle: small; "Next up: you" leads
-    s += watchSvg(f, obst, { x: f.X(6), y: f.Y(90) }, watch, watchSub, false);   // where the black line will climb
-    $('pTimeline').innerHTML = s;
+    const f = timelineFrame(H, 80, 10, 20, null, W);
+    $('pTimeline').innerHTML = timelineIdle(f, H);
+    placeKeys(f);
   } else {
-    const tl = timelineSvg(H, true, W), r = D.run;
-    const head = fin(D.p) ? tl.Y(D.p) : tl.f.pBase;
-    let s = tl.svg + readoutSvg(tl.f, tl.obst, tl.X(pl.now), head, value, D.staleText);
-    // the black line for inflation, the red line from the hold on
-    const drawn = r && r._bv ? r._bv : [];
-    const lastB = drawn.length ? drawn[drawn.length - 1] : null;
-    const onRed = ph !== 'inflate' && lastB && tl.YB;
-    const target = onRed ? { x: tl.X(pl.now), y: tl.YB(lastB.v) } : { x: tl.X(pl.now), y: head };
-    s += watchSvg(tl.f, tl.obst, target, watch, watchSub, true);
-    $('pTimeline').innerHTML = s;
+    const tl = timelineSvg(H, true, W);
+    $('pTimeline').innerHTML = tl.svg;
+    placeKeys(tl.f);
   }
   $('pNowLabel').textContent = 'Now';
   $('pCaption').textContent = cap; $('pSub').textContent = sub;
-  $('pMid').innerHTML = '';
+  // "Watch for" sits in the band under the chart, never on it
+  $('pMid').innerHTML = `<div class="label">Watch for</div><div style="font-size: 24px; font-weight: 700; line-height: 1.2">${esc(watch)}</div><div style="font-size: 17px; color: var(--ink2); line-height: 1.45">${esc(watchSub)}</div>`;
   const total = ph === 'idle' ? 80 : pl.total, left = ph === 'idle' ? 80 : Math.max(0, pl.tVent - pl.now);
   const frac = ph === 'idle' ? 1 : Math.max(0, Math.min(1, left / Math.max(total, 1)));
   $('pRight').innerHTML = `<div style="display: flex; align-items: baseline; gap: 10px"><span class="big" style="font-size: 40px; font-weight: 700; line-height: 1">${Math.round(left)}<span style="font-size: 24px"> s</span></span><span style="font-size: 24px">${ph === 'idle' ? 'in total' : 'left'}</span></div>` +
@@ -908,7 +857,6 @@ function renderPublicOutcome() {
   const tl = timelineSvg(H, false);
   let s = tl.svg;
   const obst = tl.obst.slice();
-  s += `<text x="${(PLOT_L + 1000) / 2}" y="${H - 4}" style="font: 700 14px var(--sans); fill: #5B4946" text-anchor="middle">The whole run</text>`;
   if (r && isNumber && res.markers && res.markers['refill onset (hinge)']) {
     const [tOn] = res.markers['refill onset (hinge)'];
     const x = tl.X(tOn);
@@ -1339,7 +1287,8 @@ function renderPanel() {
   const bit = (i) => live && D.sensors[i] === '1';
   // Needed to run: red when missing. Optional (upper-arm band, IMUs): grey "not fitted".
   // Paired rows: links, pressure and control, then the two bands' light and motion sensors.
-  let h = connRow('Board', live ? 'ok' : 'bad', live ? 'live' : 'reconnecting');
+  let h = connRow('Board', live ? 'ok' : 'bad',
+    live ? (B.drops ? `live, ${B.drops} drop${B.drops > 1 ? 's' : ''}` : 'live') : `retry ${B.tries || 1}`);
   h += connRow('Laptop', B.lapOpen ? 'ok' : D.analyser ? 'warn' : 'bad',
     B.lapOpen ? 'linked' : D.analyser ? 'no traces' : 'offline');
   h += connRow('Pressure', !bit(0) ? 'bad' : D.zeroed ? 'ok' : 'warn', !live ? '—' : !bit(0) ? 'missing' : D.zeroed ? 'ok' : 'not zeroed');
@@ -1356,7 +1305,9 @@ function renderPanel() {
     `${{ IDLE: 'Ready', INFLATE: 'Inflate', HOLD: 'Hold', DEFLATE: 'Deflate', DUMP: 'Venting' }[s] || s}` +
     (fin(D.p) ? `, ${Math.max(0, Math.round(D.p))} mmHg` : '');
   $('opHint').textContent = panelHint(blocker);
-  $('opErr').textContent = B.err && performance.now() - B.errAt < 8000 ? B.err : '';
+  // Offline: why the last connection closed. Live after a drop: the same, for 10 s.
+  $('opErr').textContent = B.err && performance.now() - B.errAt < 8000 ? B.err :
+    B.lastDrop && (!live || performance.now() - B.openAt < 10000) ? 'Last drop: ' + B.lastDrop : '';
 
   const tech = viewMode() === 'TECHNICAL';
   $('opViewPub').classList.toggle('on', !tech); $('opViewPub').setAttribute('aria-pressed', String(!tech));

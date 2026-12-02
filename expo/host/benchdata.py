@@ -46,6 +46,9 @@ SOURCE_ROOT = RESULTS / "bench"              # from source, as before: expo/resu
 ENV_VAR = "MAPQUEST_BENCH_DIR"
 FROZEN_NAME = "MAPQuest-bench"
 RUN_DIR = re.compile(r"run_(\d{4})(?:-(\d{4}))?")   # run_0008, or run_0008-0009 for two runs
+# <root>/archive/<set>/run_NNNN: recordings moved aside. Their numbers are
+# still counted (never reused); the index and bundles leave them out.
+ARCHIVE = "archive"
 SCHEMA = 1
 LOCK = threading.RLock()                     # run.json and the shared CSVs: GUI and worker threads
 
@@ -125,7 +128,11 @@ def highest_run(save_dir: Path = SOURCE_ROOT, results: Path | None = RESULTS, ex
             if m:
                 hi = max(hi, int(m.group(1)))
     if Path(save_dir).exists():
-        for p in Path(save_dir).iterdir():
+        dirs = list(Path(save_dir).iterdir())
+        archive = Path(save_dir) / ARCHIVE
+        if archive.is_dir():
+            dirs += [q for s in archive.iterdir() if s.is_dir() for q in s.iterdir()]
+        for p in dirs:
             m = RUN_DIR.fullmatch(p.name)
             if m and p.is_dir() and p.name not in exclude:
                 hi = max(hi, int(m.group(2) or m.group(1)))
@@ -632,6 +639,8 @@ def index_rows(root: Path) -> list[dict]:
     root = Path(root)
     rows, seen = [], set()
     for mf in sorted(root.rglob("run.json")):
+        if _archived(mf, root):
+            continue
         m = json.loads(mf.read_text(encoding="utf-8"))
         seen.add(mf.parent)
         folder = mf.parent.relative_to(root).as_posix()
@@ -661,6 +670,12 @@ def index_rows(root: Path) -> list[dict]:
     return rows
 
 
+def _archived(p: Path, root: Path) -> bool:
+    """Under <root>/archive (or a merged bundle's <machine>/archive)."""
+    parts = Path(p).relative_to(root).parts
+    return ARCHIVE in parts[:2]
+
+
 def _r(v, nd=1):
     return "" if v is None else round(float(v), nd)
 
@@ -688,7 +703,8 @@ def bundle(root: Path, out: Path | None = None, machine: str | None = None) -> P
     tmp = out.with_name(out.name + ".tmp")
     with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
         for p in sorted(root.rglob("*")):
-            if p.is_file() and p.resolve() not in (out, tmp) and not p.name.endswith(".tmp"):
+            if (p.is_file() and p.resolve() not in (out, tmp) and not p.name.endswith(".tmp")
+                    and not _archived(p, root)):
                 z.write(p, f"{machine}/{p.relative_to(root).as_posix()}")
     os.replace(tmp, out)
     return out

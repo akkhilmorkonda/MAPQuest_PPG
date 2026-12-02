@@ -170,6 +170,23 @@ def test_the_open_recording_is_not_counted(tmp_path):
     assert bd.run_numbers("no_run_20261121_140000") == []
 
 
+def test_archived_runs_keep_their_numbers_but_leave_the_dataset(tmp_path):
+    pilot = tmp_path / bd.ARCHIVE / "pilot_2026-12-01"
+    for name in ("run_0021", "run_0022-0023", "no_run_20261201_212647"):
+        (pilot / name).mkdir(parents=True)
+        (pilot / name / "raw.txt").write_text("x", encoding="utf-8")
+    (pilot / "run_0021" / "run.json").write_text('{"runs": [{"run": 21}]}', encoding="utf-8")
+    assert bd.highest_run(tmp_path, None) == 23                    # never reused
+    (tmp_path / "run_0024").mkdir()
+    (tmp_path / "run_0024" / "run.json").write_text('{"runs": [{"run": 24}]}', encoding="utf-8")
+    assert bd.highest_run(tmp_path, None) == 24
+    assert [r["run"] for r in bd.index_rows(tmp_path)] == [24]     # the pilot set stays out
+    import zipfile
+    out = bd.bundle(tmp_path, tmp_path.parent / "b.zip", machine="m")
+    names = zipfile.ZipFile(out).namelist()
+    assert "m/run_0024/run.json" in names and not any("/archive/" in n for n in names)
+
+
 def test_runs_are_numbered_consecutively_with_or_without_recording(session):
     s = session
     assert [s.n1, s.n2, s.n3, s.n4, s.n5] == [1, 2, 3, 4, 5]

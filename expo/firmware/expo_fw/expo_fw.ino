@@ -239,6 +239,11 @@ static const char *resetReasonName(esp_reset_reason_t r) {
     case ESP_RST_DEEPSLEEP: return "deep_sleep";
     case ESP_RST_BROWNOUT:  return "brownout";
     case ESP_RST_SDIO:      return "sdio";
+    case ESP_RST_USB:       return "usb";             // the USB port reset it (a serial open)
+    case ESP_RST_JTAG:      return "jtag";
+    case ESP_RST_EFUSE:     return "efuse";
+    case ESP_RST_PWR_GLITCH: return "power_glitch";   // supply dipped (a battery sag)
+    case ESP_RST_CPU_LOCKUP: return "cpu_lockup";
     default:                return "unknown";
   }
 }
@@ -854,7 +859,8 @@ static uint32_t g_p_last_good_ms  = 0;
 static bool     g_p_integrity_bad = false;
 
 // The integrity flag blocks START and dumps the cuff unless the build ignores
-// it (config.h IGNORE_PRESSURE_INTEGRITY, a temporary bench setting).
+// it (config.h IGNORE_PRESSURE_INTEGRITY: on for the fitted sensor, whose
+// readings were checked against a reference gauge).
 static bool pressureIntegrityBlocks() { return g_p_integrity_bad && !IGNORE_PRESSURE_INTEGRITY; }
 static bool     g_p_zeroed        = false;
 static float    g_p_zero_abs      = 0.0f;   // absolute mmHg with the cuff vented
@@ -971,9 +977,13 @@ static void pressureBringUp() {
   g_p_next_us = micros();
   if (g_p_status & MPRLS_ST_INTEGRITY) {
     g_p_integrity_bad = true;
-    Out.println(F("E,MPRLS memory-integrity flag set: the sensor failed its own "
-                     "calibration check. Power-cycle fully; if it persists, replace it. "
-                     "START is refused while it is set."));
+    if (IGNORE_PRESSURE_INTEGRITY)
+      Out.println(F("# MPRLS memory-integrity flag set; ignored by this build "
+                    "(IGNORE_PRESSURE_INTEGRITY: readings checked against a reference gauge)"));
+    else
+      Out.println(F("E,MPRLS memory-integrity flag set: the sensor failed its own "
+                    "calibration check. Power-cycle fully; if it persists, replace it. "
+                    "START is refused while it is set."));
   }
 }
 
@@ -1456,7 +1466,8 @@ static void printInfo() {
   Out.printf("# firmware=%s\n", FIRMWARE_VERSION);
   Out.printf("# board=%s valve_pin=%d status_led_pin=%d pressure_mux_ch=%d\n", BOARD_NAME, PIN_VALVE,
              PIN_STATUS_LED, MUX_CH_PRESSURE);
-  Out.printf("# reset_reason=%s\n", resetReasonName(esp_reset_reason()));
+  Out.printf("# reset_reason=%s uptime_s=%lu\n", resetReasonName(esp_reset_reason()),
+             (unsigned long)(millis() / 1000));
   Out.printf("# watchdog_ok=%d watchdog_ms=%lu\n", g_wdt_ok ? 1 : 0, (unsigned long)WDT_TIMEOUT_MS);
   wifiPrintInfo(Out);
   Out.printf("# controller=%lu controller_timeout_ms=%lu run_by_wifi=%d\n",
@@ -1520,7 +1531,6 @@ static void printInfo() {
 // expo: compact status for the iPad, every STATUS_PERIOD_MS. sensors is one
 // digit each for pressure, distal PPG, proximal PPG, distal IMU, proximal IMU.
 static uint32_t g_last_dropped = 0;
-static uint32_t g_last_slow = 0, g_last_failed = 0;
 
 static void statusLine() {
   dataLine("ST,%lu,%s,%d%d%d%d%d,%d,%lu,%u,%.1f,%.1f,%.2f,%.1f,%lu,%lu,%s,%lu\n", (unsigned long)micros(),
@@ -1538,17 +1548,11 @@ static void statusLine() {
     event("wifi_overflow", d);
     g_last_dropped = dropped;
   }
-  // A device closed by the board (it vanished or fell behind). The others
-  // lost nothing; this says why that one went.
-  const uint32_t slow = wifiSlowClosures(), failed = wifiSendFailures();
-  if (slow != g_last_slow || failed != g_last_failed) {
-    char d[64];
-    snprintf(d, sizeof(d), "too_slow=%lu send_failed=%lu", (unsigned long)(slow - g_last_slow),
-             (unsigned long)(failed - g_last_failed));
-    event("wifi_client_closed", d);
-    g_last_slow = slow;
-    g_last_failed = failed;
-  }
+  // The connection log: every Wi-Fi client that opens or closes, and why it
+  // closed (wifi_link.cpp). A few per pass, so a burst can't stall the loop.
+  WifiClientEvent ce;
+  for (int i = 0; i < 4 && wifiPollClientEvent(ce); i++)
+    event(ce.open ? "wifi_client_open" : "wifi_client_closed", ce.detail);
 }
 
 static void scanBus(const char *label) {
@@ -1645,7 +1649,7 @@ static void cmdStart(uint32_t src) {
   valveWrite(true);
   setState(ST_INFLATE);
   if (g_p_integrity_bad) {   // only reachable with IGNORE_PRESSURE_INTEGRITY
-    event("warning", "pressure integrity flag ignored: readings unverified (bench build)");
+    event("note", "pressure integrity flag ignored: sensor checked against a reference gauge");
   }
   if (g_view_technical) setView(false, "start");   // every new run opens on the public screen
 }

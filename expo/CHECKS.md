@@ -84,7 +84,7 @@ The valve is open throughout, and the watchdog starts after bring-up.
 | Loop pass longer than 20 ms | every pass | `slow_loop` event (at most 1 per second) |
 | Controller (Wi-Fi) heard within 2 s | every pass | `controller none lost`; consequence depends on state (below) |
 | Analyser (laptop) heard within 2 s | every pass | `analyser none lost`; its dashboard address (`analyser_url`) is cleared too |
-| Wi-Fi send buffer | every 500 ms (ST) | `wifi_overflow` (lines dropped), `wifi_client_closed` |
+| Wi-Fi send buffer | every 500 ms (ST) | `wifi_overflow` (lines dropped); every client open and close as `wifi_client_open` / `wifi_client_closed` with id, IP, time connected and the reason |
 
 ## IDLE
 
@@ -189,8 +189,10 @@ It changes nothing on the board by itself, except sending `R` once when the USB 
 - `REQUIRE_PROXIMAL_BAND` (false): the switch for when a model uses the proximal band;
 - the WROOM pin branch in `config.h`: a second board the same firmware builds for;
 - `firmware/xiao_bus_test`: the bus bring-up sketch;
-- `IGNORE_PRESSURE_INTEGRITY` (true since 2026-11-24): a bench override for a faulty MPRLS. While on,
-  the integrity flag only warns at START instead of refusing it and dumping the cuff.
+- `IGNORE_PRESSURE_INTEGRITY` (true since 2026-11-24): the fitted MPRLS reports the integrity flag
+  (status 0x44), but its readings matched a reference gauge (checked 2026-11-30). While on, the flag
+  only logs a note at START instead of refusing it and dumping the cuff. Turn it off if that sensor
+  is replaced.
 
 **Gaps worth knowing while testing:**
 - **Pulse check skipped:** `pulse_present` is skipped when there is less than 4 s of uncuffed

@@ -152,12 +152,14 @@ static const uint32_t BAND_RETRY_MS = 3000;
 // Set true when a model that uses the proximal band is in use.
 static const bool REQUIRE_PROXIMAL_BAND = false;
 
-// Bench override for the MPRLS memory-integrity flag (status bit 0x04: the
-// sensor's factory calibration fails its own check, so its readings can't be
-// trusted). false: the flag refuses START and dumps the cuff. true: it only
-// logs a warning on each START; every other limit still applies. Keep false.
-// It was true 2026-11-18..19 for a faulty sensor (status 0x44), since replaced.
-static const bool IGNORE_PRESSURE_INTEGRITY = true;   // ON 2026-11-24 at the user's request
+// MPRLS memory-integrity flag (status bit 0x04: the sensor's factory
+// calibration fails its own check). false: the flag refuses START and dumps
+// the cuff. true: it only logs a note on each START; every other pressure
+// limit (dropout, saturation, p_max, vented checks) still applies.
+// ON since 2026-11-24 for the sensor now fitted (status 0x44): the user
+// checked its readings against a reference gauge on 2026-11-30 and they are
+// accurate. Turn it off again if that sensor is replaced.
+static const bool IGNORE_PRESSURE_INTEGRITY = true;
 
 // Consecutive I2C failures before a sensor is declared lost. One glitch on a
 // long band cable should not end a run; a dead sensor should.
